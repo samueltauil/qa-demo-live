@@ -1,47 +1,59 @@
+// ============================================================
+// PR #42: Payment processing with discount support
+// This file represents the "diff" a developer submitted.
+// Use this during Block 3 (Copilot: Code Review & Bug Analysis)
+// ============================================================
+
 const { getDb } = require('../database');
 
-class PaymentService {
+// Discount codes (in production this would be in a database)
+const DISCOUNT_CODES = {
+  'SAVE10': { percent: 10, expiresAt: new Date('2026-06-30') },
+  'SAVE20': { percent: 20, expiresAt: new Date('2026-06-30') },
+  'WELCOME50': { percent: 50, expiresAt: new Date('2026-12-31') },
+};
+
+class PaymentServiceWithDiscount {
   /**
-   * Process a payment for a user.
+   * Process a payment with optional discount code.
    *
-   * @param {object} paymentData
-   * @param {number} paymentData.userId      — the ID of the paying user
-   * @param {number} paymentData.amount      — payment amount (must be > 0)
-   * @param {string} paymentData.currency    — ISO 4217 currency code (default: USD)
-   * @param {string} paymentData.description — optional description
-   * @returns {object} The created payment record
+   * ⚠️ REVIEW QUESTIONS (for Copilot demo):
+   *   - What happens if amount becomes zero after discount?
+   *   - Is there a race condition with concurrent discount usage?
+   *   - Can a user apply the same discount code twice?
    */
-  static processPayment({ userId, amount, currency = 'USD', description = '' }) {
-    if (!userId) {
-      throw new Error('User ID is required');
+  static processPayment({ userId, amount, currency = 'USD', description = '', discountCode = null }) {
+    if (!userId) throw new Error('User ID is required');
+    if (typeof amount !== 'number' || amount <= 0) throw new Error('Invalid amount');
+
+    let finalAmount = amount;
+
+    // Apply discount if code provided
+    if (discountCode) {
+      const discount = DISCOUNT_CODES[discountCode.toUpperCase()];
+
+      if (!discount) {
+        throw new Error('Invalid discount code');
+      }
+
+      // BUG: doesn't check expiration properly (uses string comparison)
+      // This is intentional for the PR review demo
+      if (discount.expiresAt < Date.now()) {
+        throw new Error('Discount code has expired');
+      }
+
+      finalAmount = amount * (1 - discount.percent / 100);
+
+      // BUG: doesn't handle case where finalAmount becomes 0
+      // (e.g., WELCOME50 on a $1 item rounds to $0.50, but
+      //  what about a 100% code if one were added?)
     }
 
-    if (amount === undefined || amount === null) {
-      throw new Error('Amount is required');
-    }
-
-    if (typeof amount !== 'number' || isNaN(amount)) {
-      throw new Error('Amount must be a valid number');
-    }
-
-    if (amount <= 0) {
-      throw new Error('Amount must be greater than zero');
-    }
-
-    if (amount > 999999.99) {
-      throw new Error('Amount exceeds maximum limit');
-    }
-
-    // Round to 2 decimal places
-    const roundedAmount = Math.round(amount * 100) / 100;
+    const roundedAmount = Math.round(finalAmount * 100) / 100;
 
     const db = getDb();
-
-    // Verify user exists
     const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
-    if (!user) {
-      throw new Error('User not found');
-    }
+    if (!user) throw new Error('User not found');
 
     const result = db.prepare(
       'INSERT INTO payments (user_id, amount, currency, status, description) VALUES (?, ?, ?, ?, ?)'
@@ -50,67 +62,15 @@ class PaymentService {
     return {
       id: result.lastInsertRowid,
       userId,
-      amount: roundedAmount,
+      originalAmount: amount,
+      discountApplied: discountCode ? discountCode.toUpperCase() : null,
+      finalAmount: roundedAmount,
       currency: currency.toUpperCase(),
       status: 'completed',
       description,
       createdAt: new Date().toISOString()
     };
   }
-
-  /**
-   * Refund a payment. Changes status to 'refunded' and creates a negative entry.
-   */
-  static refundPayment(paymentId) {
-    const db = getDb();
-
-    const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(paymentId);
-    if (!payment) {
-      throw new Error('Payment not found');
-    }
-
-    if (payment.status === 'refunded') {
-      throw new Error('Payment has already been refunded');
-    }
-
-    // Update original payment
-    db.prepare('UPDATE payments SET status = ? WHERE id = ?').run('refunded', paymentId);
-
-    // Create refund record
-    const result = db.prepare(
-      'INSERT INTO payments (user_id, amount, currency, status, description) VALUES (?, ?, ?, ?, ?)'
-    ).run(payment.user_id, -payment.amount, payment.currency, 'refund', `Refund for payment #${paymentId}`);
-
-    return {
-      id: result.lastInsertRowid,
-      originalPaymentId: paymentId,
-      amount: -payment.amount,
-      currency: payment.currency,
-      status: 'refund',
-      createdAt: new Date().toISOString()
-    };
-  }
-
-  /**
-   * Get payment history for a user.
-   */
-  static getPaymentsByUser(userId) {
-    const db = getDb();
-    return db.prepare(
-      'SELECT * FROM payments WHERE user_id = ? ORDER BY created_at DESC'
-    ).all(userId);
-  }
-
-  /**
-   * Calculate total revenue.
-   */
-  static getTotalRevenue() {
-    const db = getDb();
-    const row = db.prepare(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE status = 'completed'"
-    ).get();
-    return row.total;
-  }
 }
 
-module.exports = PaymentService;
+module.exports = PaymentServiceWithDiscount;
